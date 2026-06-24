@@ -25,8 +25,8 @@
 //!     None
 //! }, |record_sets| {
 //!     // This function runs in the main thread. It provides a streaming iterator over
-//!     // record sets and the corresponding return values from the worker function
-//!     // (not necessarily in the same order as in the file)
+//!     // record sets and the corresponding return values from the worker function,
+//!     // in input order (use `read_parallel_unordered` for completion order)
 //!     while let Some(result) = record_sets.next() {
 //!         let (record_set, found) = result.unwrap();
 //!         if let Some((i, pos)) = found {
@@ -71,6 +71,7 @@
 
 use std::io;
 
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::sync::mpsc;
 
@@ -80,6 +81,12 @@ pub trait Reader {
     fn fill_data(&mut self, record: &mut Self::DataSet) -> Option<Result<(), Self::Err>>;
 }
 
+/// Reads record sets in a background thread, processes them in `n_threads`
+/// worker threads, and presents the results to `func` **in input order**.
+///
+/// A slow batch is held back until its predecessors finish, so it can pin up to
+/// `queue_len` record sets in memory and briefly stall reading. For
+/// completion-order results without that, see [`read_parallel_unordered`].
 pub fn read_parallel<R, O, W, F, Out>(
     reader: R,
     n_threads: u32,
@@ -97,6 +104,36 @@ where
     read_parallel_init::<_, (), _, (), _, _, (), _, _, Out>(
         n_threads,
         queue_len,
+        true,
+        || Ok::<_, ()>(reader),
+        || Ok::<_, ()>(R::DataSet::default()),
+        work,
+        func,
+    )
+    .unwrap()
+}
+
+/// Like [`read_parallel`], but results are presented to `func` in worker
+/// **completion order**, which is non-deterministic. Slightly faster, since it
+/// skips the reorder buffer; use it only when input order does not matter.
+pub fn read_parallel_unordered<R, O, W, F, Out>(
+    reader: R,
+    n_threads: u32,
+    queue_len: usize,
+    work: W,
+    func: F,
+) -> Out
+where
+    R: Reader + Send,
+    R::DataSet: Default,
+    O: Default + Send,
+    W: Send + Sync + Fn(&mut R::DataSet) -> O,
+    F: FnMut(&mut ParallelRecordsets<R::DataSet, R::Err, O>) -> Out,
+{
+    read_parallel_init::<_, (), _, (), _, _, (), _, _, Out>(
+        n_threads,
+        queue_len,
+        false,
         || Ok::<_, ()>(reader),
         || Ok::<_, ()>(R::DataSet::default()),
         work,
@@ -107,9 +144,13 @@ where
 
 /// This function allows initiating the reader and datasets using a closure.
 /// This is more flexible and allows readers not to be `Send`
+///
+/// If `ordered` is `true`, results are presented to `func` in input order via a
+/// reorder buffer on the consumer side; if `false`, in worker completion order.
 pub fn read_parallel_init<R, E, Ri, Er, O, Di, Ed, W, F, Out>(
     n_threads: u32,
     queue_len: usize,
+    ordered: bool,
     reader_init: Ri,
     mut dataset_init: Di,
     work: W,
@@ -136,6 +177,9 @@ where
 
             pool.scoped(|pool_scope| {
                 let work = &work;
+                // Number batches in input order as they are read, so the consumer
+                // can restore that order regardless of worker completion order.
+                let mut index = 0usize;
 
                 loop {
                     // recycle an old DataSet sent back after use
@@ -151,11 +195,13 @@ where
                     if let Some(res) = reader.fill_data(&mut data) {
                         match res {
                             Ok(_) => {
+                                let batch_index = index;
+                                index += 1;
                                 // expensive work carried out by func()
                                 pool_scope.execute(move || {
                                     let out = work(&mut data);
 
-                                    done_send.send(Some(Ok((data, out)))).ok();
+                                    done_send.send(Some(Ok((batch_index, data, out)))).ok();
                                 });
                             }
                             Err(e) => {
@@ -185,6 +231,11 @@ where
             empty_send,
             done_recv,
             current_recordset: dataset_init()?,
+            ordered,
+            pending: BTreeMap::new(),
+            next_index: 0,
+            finished: false,
+            error: None,
         };
 
         let out = func(&mut rsets);
@@ -196,6 +247,11 @@ where
     .unwrap()
 }
 
+/// A finished batch sent from a worker to the consumer: its input-order index
+/// paired with the recycled dataset and the work output, or an error / `None`
+/// end-of-stream marker.
+type DoneMessage<R, O, E> = Option<Result<(usize, R, O), E>>;
+
 pub struct ParallelRecordsets<R, E, O>
 where
     R: Send,
@@ -203,8 +259,15 @@ where
     O: Send,
 {
     empty_send: mpsc::SyncSender<R>,
-    done_recv: mpsc::Receiver<Option<Result<(R, O), E>>>,
+    done_recv: mpsc::Receiver<DoneMessage<R, O, E>>,
     current_recordset: R,
+    ordered: bool,
+    // Out-of-order results held until their turn (ordered mode), bounded by
+    // `queue_len`. A read error is deferred behind the batches that preceded it.
+    pending: BTreeMap<usize, (R, O)>,
+    next_index: usize,
+    finished: bool,
+    error: Option<E>,
 }
 
 impl<R, E, O> ParallelRecordsets<R, E, O>
@@ -216,16 +279,53 @@ where
     #[allow(clippy::should_implement_trait)]
     #[inline]
     pub fn next(&mut self) -> Option<Result<(&mut R, O), E>> {
-        self.done_recv.recv().unwrap().map(move |result| {
-            match result {
-                Ok((r, o)) => {
-                    let prev_rset = ::std::mem::replace(&mut self.current_recordset, r);
-                    self.empty_send.send(prev_rset).ok(); // error: channel closed is not a problem, happens after calling stop()
-                    Ok((&mut self.current_recordset, o))
-                }
-                Err(e) => Err(e),
+        if self.ordered {
+            self.next_ordered()
+        } else {
+            self.next_unordered()
+        }
+    }
+
+    /// Recycle the previously lent dataset and lend out `set`.
+    #[inline]
+    fn yield_set(&mut self, set: R, out: O) -> Option<Result<(&mut R, O), E>> {
+        let prev_rset = ::std::mem::replace(&mut self.current_recordset, set);
+        self.empty_send.send(prev_rset).ok(); // channel closed is fine, happens after stop()
+        Some(Ok((&mut self.current_recordset, out)))
+    }
+
+    fn next_unordered(&mut self) -> Option<Result<(&mut R, O), E>> {
+        match self.done_recv.recv() {
+            // A finished batch (index ignored in this mode): lend it out.
+            Ok(Some(Ok((_index, r, o)))) => self.yield_set(r, o),
+            // A read error from the reader thread: surface it.
+            Ok(Some(Err(e))) => Some(Err(e)),
+            // `None` = reader reached EOF; `Err` = channel closed early. Done either way.
+            Ok(None) | Err(_) => None,
+        }
+    }
+
+    fn next_ordered(&mut self) -> Option<Result<(&mut R, O), E>> {
+        loop {
+            // Yield the next batch in input order as soon as it has arrived.
+            if let Some((r, o)) = self.pending.remove(&self.next_index) {
+                self.next_index += 1;
+                return self.yield_set(r, o);
             }
-        })
+            // Nothing more will arrive once the reader has finished: emit a
+            // deferred error (now that earlier batches are out) or stop.
+            if self.finished {
+                return self.error.take().map(Err);
+            }
+            match self.done_recv.recv() {
+                Ok(Some(Ok((index, r, o)))) => {
+                    self.pending.insert(index, (r, o));
+                }
+                // Terminal, but follows the batches read before it; defer it.
+                Ok(Some(Err(e))) => self.error = Some(e),
+                Ok(None) | Err(_) => self.finished = true,
+            }
+        }
     }
 }
 
@@ -299,6 +399,7 @@ macro_rules! parallel_record_impl {
             $crate::parallel::read_parallel_init::<_, E, _, _, _, _, Es, _, _, _>(
                 n_threads,
                 queue_len,
+                true,
                 || reader_init().map($crate::parallel::ReusableReader::<$rdr, (Vec<D>, S)>::new),
                 || rset_data_init().map(|d| (<$dataset>::default(), (vec![], d))),
                 |&mut (ref mut recordset, (ref mut out, ref mut rset_data))| {
